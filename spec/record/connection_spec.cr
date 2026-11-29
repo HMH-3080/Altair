@@ -200,6 +200,38 @@ describe Altair::Record::Connection do
     end
   end
 
+  it "rejects a nested query on the same transaction connection" do
+    conn = spec_connection
+    begin
+      expect_raises(Altair::Record::NestedQueryError, /materialize/) do
+        conn.transaction do
+          conn.query("SELECT COUNT(*) FROM widgets") do |_rs|
+            conn.query("SELECT COUNT(*) FROM widgets") { |_inner| }
+          end
+        end
+      end
+      conn.query_one("SELECT COUNT(*) FROM widgets") { |rs| rs.read(Int64) }.should eq(0_i64)
+    ensure
+      conn.close
+    end
+  end
+
+  it "allows a nested query outside a transaction" do
+    conn = concurrent_connection
+    begin
+      values = [] of Int64
+      conn.query("SELECT COUNT(*) FROM widgets") do |_rs|
+        conn.query("SELECT COUNT(*) FROM widgets") do |inner|
+          inner.move_next
+          values << inner.read(Int64)
+        end
+      end
+      values.should eq([0_i64])
+    ensure
+      conn.close
+    end
+  end
+
   it "isolates concurrent transactions across fibers" do
     conn = concurrent_connection
     unless parallel_writers?(conn)

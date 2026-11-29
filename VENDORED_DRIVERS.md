@@ -32,6 +32,14 @@ The `pg` and `sqlite3` distribution commits both pin the same `db` fork internal
 
 Named prepared-statement caching is deliberately not included. It was evaluated and rejected because reused server-side plans became stale after DDL and broke the driver contract suite.
 
+### Altair connection contract
+
+- Relation results are materialized before they are yielded; the low-level
+  `query` API rejects a second query while a result set is open on the same
+  transaction connection with `Altair::Record::NestedQueryError`. This keeps
+  one extended-query exchange per physical connection even though the
+  driver's lock is reentrant by fiber.
+
 ### crystal-db
 
 - `PoolRetryAttemptsExceeded` preserves the last pool resource loss or refusal as its cause.

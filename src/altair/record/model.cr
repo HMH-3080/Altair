@@ -204,16 +204,23 @@ module Altair
 
       # The set of attributes changed since the last load or save. Consumed
       # by `update_row` so a save only writes the columns that actually
-      # changed.
-      @dirty : Set(Symbol) = Set(Symbol).new
+      # changed. Lazily allocated: a record that is only read never pays
+      # for an empty set.
+      @dirty : Set(Symbol)? = nil
 
       # The attribute values as of the last load or save — the baseline
-      # `restore_attributes` reverts to.
-      @originals : Hash(Symbol, Value) = {} of Symbol => Value
+      # `restore_attributes` reverts to. Populated per attribute on the
+      # first mutation of a loaded or saved record, so hydration does not
+      # build a full snapshot.
+      @originals : Hash(Symbol, Value)? = nil
+
+      # Whether this record has a persisted baseline to restore to.
+      @__loaded : Bool = false
 
       # Whether any attribute changed since the last load or save.
       def changed? : Bool
-        !@dirty.empty?
+        dirty = @dirty
+        !dirty.nil? && !dirty.empty?
       end
 
       # The primary key normalized to Int64 — the polymorphic loaders'
@@ -225,12 +232,12 @@ module Altair
 
       # The changed attributes, sorted by name.
       def changed_attributes : Array(Symbol)
-        @dirty.to_a.sort
+        @dirty.try(&.to_a.sort) || [] of Symbol
       end
 
       # Whether the given attribute changed since the last load or save.
       def attribute_changed?(name : Symbol) : Bool
-        @dirty.includes?(name)
+        @dirty.try(&.includes?(name)) || false
       end
 
       # Reverts attributes to their values at the last load or save. With
@@ -251,14 +258,21 @@ module Altair
           unless self.class.column_names.includes?(name.to_s)
             raise ArgumentError.new("Unknown column :#{name} for #{self.class.table_name}")
           end
-          next unless @originals.has_key?(name)
-          restore_column_value(name, @originals[name])
-          @dirty.delete(name)
+          originals = @originals
+          next unless originals && originals.has_key?(name)
+          restore_column_value(name, originals[name])
+          @dirty.try(&.delete(name))
         end
       end
 
-      # The errors of this record, populated by `valid?`.
-      getter errors : Errors = Errors.new
+      # The errors of this record, populated by `valid?`. Allocated on
+      # first access so a read-only record carries no error container.
+      @errors : Errors? = nil
+
+      # The validation errors for this record.
+      def errors : Errors
+        @errors ||= Errors.new
+      end
 
       # The table backing this model. Overridden by the `table` macro.
       def self.table_name : String
@@ -413,7 +427,11 @@ module Altair
 
           def {{ col_name.id }}=(value : {{ CRYSTAL_TYPE[type].id }}{% if nullable %}?{% end %}) : Nil
             {% unless primary %}
-              @dirty << :{{ col_name.id }}
+              if @__loaded
+                originals = (@originals ||= {} of Symbol => Value)
+                originals[:{{ col_name.id }}] = @{{ col_name.id }} unless originals.has_key?(:{{ col_name.id }})
+              end
+              (@dirty ||= Set(Symbol).new) << :{{ col_name.id }}
             {% end %}
             @{{ col_name.id }} = value
           end
@@ -468,22 +486,28 @@ module Altair
 
         def self.from_row(rs : DB::ResultSet) : self
           record = new
+          record.hydrate(rs)
+          record
+        end
+
+        # Loads the row into this record without touching dirty tracking;
+        # a freshly hydrated record already matches its persisted baseline.
+        protected def hydrate(rs : DB::ResultSet) : Nil
           {% for col_name, col in columns %}
             {% type = col[:type] %}
             {% nullable = col[:primary] || col[:null] %}
             {% read_type = CRYSTAL_TYPE[type].id %}
             {% if type == :json %}
               value = connection.adapter.read_json(rs)
-              record.{{ col_name.id }} = {% if nullable %}value{% else %}value.not_nil!{% end %}
+              @{{ col_name.id }} = {% if nullable %}value{% else %}value.not_nil!{% end %}
             {% elsif type == :decimal %}
               value = connection.adapter.read_decimal(rs)
-              record.{{ col_name.id }} = {% if nullable %}value{% else %}value.not_nil!{% end %}
+              @{{ col_name.id }} = {% if nullable %}value{% else %}value.not_nil!{% end %}
             {% else %}
-              record.{{ col_name.id }} = rs.read({{ read_type.id }}{% if nullable %}?{% end %})
+              @{{ col_name.id }} = rs.read({{ read_type.id }}{% if nullable %}?{% end %})
             {% end %}
           {% end %}
-          record.clear_dirty
-          record
+          @__loaded = true
         end
 
         {% for col_name, col in columns %}
@@ -721,11 +745,9 @@ module Altair
         end
 
         protected def clear_dirty : Nil
-          @dirty.clear
-          @originals.clear
-          {% for col_name, col in columns %}
-            @originals[:{{ col_name.id }}] = @{{ col_name.id }}
-          {% end %}
+          @dirty = nil
+          @originals = nil
+          @__loaded = true
         end
 
         # Writes a restored baseline value back into its typed attribute.
@@ -742,7 +764,7 @@ module Altair
 
         private def update_row : Nil
           conn = connection
-          columns = @dirty.to_a.sort
+          columns = @dirty.try(&.to_a.sort) || return
           return if columns.empty?
           adapter = conn.adapter
           sql = conn.sql_template("update:#{self.class.table_name}:#{columns.join("-")}") do
@@ -839,7 +861,11 @@ module Altair
         end
 
         def {{ name.id }}=(value : {{ enum_name }}?) : Nil
-          @dirty << :{{ name.id }}
+          if @__loaded
+            originals = (@originals ||= {} of Symbol => Value)
+            originals[:{{ name.id }}] = @{{ name.id }} unless originals.has_key?(:{{ name.id }})
+          end
+          (@dirty ||= Set(Symbol).new) << :{{ name.id }}
           @{{ name.id }} = value.nil? ? nil : value.to_s.underscore
         end
 
@@ -985,9 +1011,9 @@ module Altair
       # Validates the record, clearing previous errors. Returns whether the
       # record is valid.
       def valid? : Bool
-        @errors.clear
+        errors.clear
         _run_validations
-        @errors.empty?
+        errors.empty?
       end
 
       # Persists the record: inserts when the id is `nil`, updates
@@ -1051,11 +1077,9 @@ module Altair
         if @id.nil?
           apply_create_timestamps
           insert
-        else
-          unless @dirty.empty?
-            apply_update_timestamps
-            update_row
-          end
+        elsif changed?
+          apply_update_timestamps
+          update_row
         end
         clear_dirty
         true
@@ -1077,7 +1101,7 @@ module Altair
               _run_callbacks(:after_create)
             else
               _run_callbacks(:before_update)
-              unless @dirty.empty?
+              if changed?
                 apply_update_timestamps
                 update_row
               end

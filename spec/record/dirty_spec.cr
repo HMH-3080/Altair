@@ -42,6 +42,21 @@ describe Altair::Record::Model, "dirty tracking" do
     post.changed_attributes.should eq([] of Symbol)
   end
 
+  it "leaves an unsaved record's in-memory change untouched" do
+    post = Post.new(title: "fresh")
+    post.title = "mutated"
+    post.restore_attributes(:title)
+    post.title.should eq("mutated")
+  end
+
+  it "restores a saved record to its post-save value" do
+    post = Post.create(title: "saved", views: 3, published: true)
+    post.title = "mutated"
+    post.restore_attributes(:title)
+    post.title.should eq("saved")
+    post.changed?.should be_false
+  end
+
   it "restores a loaded attribute to its original value" do
     post = Post.create(title: "original", views: 5, published: true)
     reloaded = Post.find(post.id.not_nil!).not_nil!

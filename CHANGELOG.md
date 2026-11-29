@@ -9,12 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Record hydration writes columns directly and allocates dirty tracking,
+  original-value snapshots and the errors container lazily. Read-only
+  records no longer pay for empty containers: `Item.find` allocates about
+  33% fewer bytes per call, while dirty tracking and `restore_attributes`
+  keep the same behavior.
 - Website: rebuilt for v0.6.0 with corrected middleware and mail facts, a
   404 page, sitemap/robots, content-hashed assets, a mobile navigation
   drawer, keyboard-accessible tabs and search, and WCAG contrast fixes.
 
 ### Fixed
 
+- A nested database query inside an open transaction result set now raises
+  `Altair::Record::NestedQueryError` instead of sending a second exchange
+  into the same PostgreSQL connection. Materialize the outer rows first
+  (`to_a`) when a nested query is intentional.
 - Release binaries are built on native runners: Linux ARM64 on
   `ubuntu-24.04-arm` and macOS Intel on `macos-15-intel`. Every binary's
   architecture is verified before it is uploaded, so a mislabeled asset now

@@ -9,6 +9,16 @@ require "atomic"
 
 module Altair
   module Record
+    # Raised when a query starts while another result set is still open on
+    # the same transaction connection. PostgreSQL's extended-query protocol
+    # allows one exchange at a time per connection; materialize the outer
+    # rows first (for example with `to_a`) and then query again.
+    class NestedQueryError < Altair::Error
+      def initialize(message : String = "Nested database query on a transaction connection: materialize the outer result set before querying again")
+        super(message)
+      end
+    end
+
     class Connection
       # Upper bound on cached SQL templates per connection. Template keys are
       # interned statement shapes (an interned literal plus a column list),
@@ -76,6 +86,12 @@ module Altair
       # the transaction. Each fiber gets its own connection, so concurrent
       # transactions on the shared connection never clobber each other.
       @active_connections = {} of Fiber => DB::Connection
+
+      # Fibers with a result set currently open on their transaction
+      # connection. The extended-query protocol cannot run a second exchange
+      # on that socket until the first result set is drained, so a nested
+      # query raises instead of desynchronizing the wire.
+      @active_queries = Set(Fiber).new
 
       # Savepoint counters, keyed by fiber, for nested transactions. Keeping
       # these per fiber guarantees a fiber never reuses another fiber's
@@ -336,7 +352,9 @@ module Altair
           end
         elsif conn = active_connection
           record_target(QueryEvent::Target::Primary)
-          conn.fetch_or_build_prepared_statement(sql).exec(*db_args, args: args)
+          with_active_query do
+            conn.fetch_or_build_prepared_statement(sql).exec(*db_args, args: args)
+          end
         elsif Altair::Record.checkout_hooks?
           record_target(QueryEvent::Target::Primary)
           run_checkout { @database.exec(sql, *db_args, args: args) }
@@ -367,8 +385,10 @@ module Altair
           end
         elsif conn = active_connection
           record_target(QueryEvent::Target::Primary)
-          conn.fetch_or_build_prepared_statement(sql).query(*args, args: values) do |rs|
-            block.call(rs)
+          with_active_query do
+            conn.fetch_or_build_prepared_statement(sql).query(*args, args: values) do |rs|
+              block.call(rs)
+            end
           end
         elsif @replica.nil?
           if Altair::Record.checkout_hooks?
@@ -418,9 +438,11 @@ module Altair
           end
         elsif conn = active_connection
           record_target(QueryEvent::Target::Primary)
-          conn.fetch_or_build_prepared_statement(sql).query(*args) do |rs|
-            rs.move_next || raise DB::NoResultsError.new("No results")
-            block.call(rs)
+          with_active_query do
+            conn.fetch_or_build_prepared_statement(sql).query(*args) do |rs|
+              rs.move_next || raise DB::NoResultsError.new("No results")
+              block.call(rs)
+            end
           end
         elsif @replica.nil?
           if Altair::Record.checkout_hooks?
@@ -553,6 +575,22 @@ module Altair
         @lock.synchronize { @active_connections[Fiber.current]? }
       end
 
+      # Marks the calling fiber as having an open result set on its
+      # transaction connection. A second query in the same fiber is rejected
+      # before it can send frames into the first exchange.
+      private def with_active_query(& : -> U) : U forall U
+        fiber = Fiber.current
+        @lock.synchronize do
+          raise NestedQueryError.new if @active_queries.includes?(fiber)
+          @active_queries << fiber
+        end
+        begin
+          yield
+        ensure
+          @lock.synchronize { @active_queries.delete(fiber) }
+        end
+      end
+
       # Records the fiber as the owner of a transaction connection. The
       # counter increments before the map write so a concurrent statement
       # that reads it never misses a registered transaction.
@@ -567,6 +605,7 @@ module Altair
       private def clear_active(fiber : Fiber) : Nil
         @lock.synchronize do
           @active_connections.delete(fiber)
+          @active_queries.delete(fiber)
           @savepoint_counters.delete(fiber)
         end
         @active_transactions.sub(1)
@@ -629,7 +668,9 @@ module Altair
             # The statement-specific runner records SQL and decode spans at
             # their exact boundaries. Wrapping the whole block here would
             # fold row decoding back into sql_time for transactions.
-            result = block.call(conn, meter)
+            with_active_query do
+              result = block.call(conn, meter)
+            end
           else
             checkout_started = Time.instant
             if op == QueryEvent::Operation::Query
